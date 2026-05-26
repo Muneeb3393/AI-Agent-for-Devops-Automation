@@ -130,6 +130,19 @@ def createRepo(repo_name, private=False):
     }
 
 
+def deleteRepo(repo_name):
+    g = get_client()
+    repo = g.get_repo(repo_name)
+    full_name = repo.full_name
+
+    repo.delete()
+
+    return {
+        "status": "deleted",
+        "repo": full_name
+    }
+
+
 def getRepoInfo(repo_name):
     g = get_client()
     repo = g.get_repo(repo_name)

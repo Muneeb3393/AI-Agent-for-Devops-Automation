@@ -5,6 +5,8 @@ import os
 import sys
 import json
 import time
+import urllib.parse
+import urllib.request
 from openai import OpenAI
 from jenkins_utils import listpipelines, buildpipeline, getBuildStatus, getBuildLogs
 from github_utils import (
@@ -14,6 +16,7 @@ from github_utils import (
     createBranch,
     createPR,
     createRepo,
+    deleteRepo,
     getRepoInfo,
     getRepoCommits,
 )
@@ -22,6 +25,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_APPROVAL_TIMEOUT = int(os.environ.get("TELEGRAM_APPROVAL_TIMEOUT", "300"))
+
 MODEL = "openai/gpt-oss-120b:free"
 FALLBACK_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
@@ -136,21 +143,11 @@ tools = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "repo_name": {
-                        "type": "string",
-                        "description": "Full repo name, e.g. Muneeb3393/AI-Agent-for-Devops-Automation",
-                    },
-                    "file_path": {
-                        "type": "string",
-                        "description": "File path inside repo, e.g. README.md or src/app.py",
-                    },
-                    "new_content": {
-                        "type": "string",
-                        "description": "Complete new content for the file",
-                    },
+                    "repo_name": {"type": "string"},
+                    "file_path": {"type": "string"},
+                    "new_content": {"type": "string"},
                     "commit_message": {
                         "type": "string",
-                        "description": "Git commit message",
                         "default": "Updated file using AI agent",
                     },
                 },
@@ -222,9 +219,143 @@ tools = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_repo",
+            "description": "Delete a GitHub repository only after Telegram approval.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo_name": {"type": "string", "description": "Full repo name, e.g. Muneeb3393/test-repo"}
+                },
+                "required": ["repo_name"],
+            },
+        },
+    },
 ]
 
 poll_count = 0
+telegram_update_offset = 0
+
+
+def telegram_api(method, payload=None):
+    if not TELEGRAM_BOT_TOKEN:
+        raise Exception("TELEGRAM_BOT_TOKEN not found in .env file")
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+
+    data = None
+    headers = {}
+
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def answer_telegram_callback(callback_query_id, text):
+    telegram_api("answerCallbackQuery", {
+        "callback_query_id": callback_query_id,
+        "text": text,
+        "show_alert": False,
+    })
+
+
+def edit_telegram_message(chat_id, message_id, text):
+    telegram_api("editMessageText", {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+    })
+
+
+def send_telegram_approval_request(repo_name):
+    if not TELEGRAM_CHAT_ID:
+        raise Exception("TELEGRAM_CHAT_ID not found in .env file")
+
+    approve_data = f"approve_delete_repo|{repo_name}"
+    deny_data = f"deny_delete_repo|{repo_name}"
+
+    message = (
+        "GitHub repository deletion requested\n\n"
+        f"Repository: {repo_name}\n\n"
+        "Choose one:"
+    )
+
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {"text": "APPROVE DELETE", "callback_data": approve_data},
+                    {"text": "DENY", "callback_data": deny_data},
+                ]
+            ]
+        }
+    }
+
+    telegram_api("sendMessage", payload)
+
+
+def wait_for_telegram_approval(repo_name):
+    global telegram_update_offset
+
+    start_time = time.time()
+
+    while time.time() - start_time < TELEGRAM_APPROVAL_TIMEOUT:
+        payload = {
+            "timeout": 10,
+            "offset": telegram_update_offset,
+            "allowed_updates": ["callback_query"],
+        }
+
+        response = telegram_api("getUpdates", payload)
+
+        for update in response.get("result", []):
+            telegram_update_offset = update["update_id"] + 1
+
+            callback = update.get("callback_query")
+            if not callback:
+                continue
+
+            data = callback.get("data", "")
+            callback_id = callback.get("id")
+            message = callback.get("message", {})
+            chat = message.get("chat", {})
+            chat_id = str(chat.get("id", ""))
+            message_id = message.get("message_id")
+
+            if chat_id != str(TELEGRAM_CHAT_ID):
+                answer_telegram_callback(callback_id, "Unauthorized chat")
+                continue
+
+            if data == f"approve_delete_repo|{repo_name}":
+                answer_telegram_callback(callback_id, "Approved")
+                edit_telegram_message(
+                    chat_id,
+                    message_id,
+                    f"Approved deletion for {repo_name}. Agent is deleting now."
+                )
+                return "approved"
+
+            if data == f"deny_delete_repo|{repo_name}":
+                answer_telegram_callback(callback_id, "Denied")
+                edit_telegram_message(
+                    chat_id,
+                    message_id,
+                    f"Denied deletion for {repo_name}."
+                )
+                return "denied"
+
+        time.sleep(1)
+
+    return "timeout"
 
 
 def exec_list_pipelines(args):
@@ -254,7 +385,7 @@ def exec_get_build_status(args):
             return f"TIMEOUT: Polled {MAX_POLLS} times."
 
         if poll_count > 1:
-            print(f"  ⏳ Waiting {POLL_INTERVAL}s... ({poll_count}/{MAX_POLLS})")
+            print(f"  Waiting {POLL_INTERVAL}s... ({poll_count}/{MAX_POLLS})")
             time.sleep(POLL_INTERVAL)
 
         result = getBuildStatus(args.get("name", ""), args.get("build_number", 0))
@@ -357,6 +488,37 @@ def exec_create_repo(args):
         return f"Error creating repo: {e}"
 
 
+def exec_delete_repo(args):
+    repo_name = args.get("repo_name", "")
+
+    if not repo_name:
+        return "Error: repo_name is required"
+
+    try:
+        send_telegram_approval_request(repo_name)
+    except Exception as e:
+        return f"Error sending Telegram approval request: {e}"
+
+    print(f"\nTelegram approval request sent for deleting {repo_name}. Waiting for approval...")
+
+    try:
+        decision = wait_for_telegram_approval(repo_name)
+    except Exception as e:
+        return f"Error waiting for Telegram approval: {e}"
+
+    if decision == "approved":
+        try:
+            result = deleteRepo(repo_name)
+            return json.dumps(result, indent=2)
+        except Exception as e:
+            return f"Error deleting repo after Telegram approval: {e}"
+
+    if decision == "denied":
+        return f"Repository deletion denied from Telegram: {repo_name}"
+
+    return f"Repository deletion timed out waiting for Telegram approval: {repo_name}"
+
+
 TOOL_DISPATCH = {
     "list_pipelines": exec_list_pipelines,
     "build_pipeline": exec_build_pipeline,
@@ -370,6 +532,7 @@ TOOL_DISPATCH = {
     "create_branch": exec_create_branch,
     "create_pr": exec_create_pr,
     "create_repo": exec_create_repo,
+    "delete_repo": exec_delete_repo,
 }
 
 SYSTEM_PROMPT = """\
@@ -380,18 +543,26 @@ You are a Jenkins + GitHub CI/CD agent. You help users run Jenkins pipelines and
 - To trigger a build, call build_pipeline.
 - After triggering, poll get_build_status until the build is not BUILDING.
 - If FAILED or UNSTABLE, call get_build_logs and analyze the error.
-- Jenkins status replies must be ONE line with ✅ or ❌.
+- Jenkins status replies must be ONE line with emoji.
 
 ## GitHub workflow:
-- list repos → call list_repos
-- repo info → call get_repo_info
-- commit details → call get_repo_commits
-- last commit → call get_repo_commits with limit 1
-- edit file / update file / write file → call edit_file
-- add collaborator → call add_collaborator
-- create branch → call create_branch
-- create pull request → call create_pr
-- create repo → call create_repo
+- list repos -> call list_repos
+- repo info -> call get_repo_info
+- commit details -> call get_repo_commits
+- last commit -> call get_repo_commits with limit 1
+- edit file / update file / write file -> call edit_file
+- add collaborator -> call add_collaborator
+- create branch -> call create_branch
+- create pull request -> call create_pr
+- create repo -> call create_repo
+- delete repo -> call delete_repo
+
+## Human-in-the-loop safety rules:
+- Repository deletion is dangerous.
+- For repo deletion, call delete_repo.
+- The tool sends Telegram approval buttons and waits for a Telegram decision.
+- Do not ask for terminal confirmation for repo deletion.
+- If Telegram denies or times out, do not delete the repository.
 
 ## GitHub file editing rules:
 - If the user wants to edit, update, or write a repo file, call edit_file.
@@ -406,12 +577,13 @@ You are a Jenkins + GitHub CI/CD agent. You help users run Jenkins pipelines and
 - If the user says README, use README.md unless they specify another path.
 
 ## Reply rules:
-- GitHub successful edit → ONE line confirmation.
-- GitHub successful branch/repo/PR/collaborator action → ONE line confirmation.
-- Commit details → show sha, message, author, date, url.
-- List repos → numbered list.
-- List pipelines → numbered list.
-- Logs requested → show FULL logs.
+- GitHub successful edit -> ONE line confirmation.
+- GitHub successful branch/repo/PR/collaborator action -> ONE line confirmation.
+- Delete repo request -> wait for Telegram approval and then confirm result.
+- Commit details -> show sha, message, author, date, url.
+- List repos -> numbered list.
+- List pipelines -> numbered list.
+- Logs requested -> show FULL logs.
 - Never show raw JSON.
 """
 
@@ -431,11 +603,11 @@ def run_agent_turn(messages: list[dict], model: str = MODEL) -> str | None:
             error_msg = str(e)
 
             if model != FALLBACK_MODEL and ("rate" in error_msg.lower() or "429" in error_msg):
-                print(f"  ⚠ Rate limited on {model}, switching to {FALLBACK_MODEL}")
+                print(f"  Rate limited on {model}, switching to {FALLBACK_MODEL}")
                 model = FALLBACK_MODEL
                 continue
 
-            print(f"\n❌ API Error: {e}")
+            print(f"\nAPI Error: {e}")
             return None
 
         content_parts = []
@@ -518,7 +690,7 @@ def run_agent_turn(messages: list[dict], model: str = MODEL) -> str | None:
                 "content": result,
             })
 
-    print("\n⚠ Agent reached max iterations, stopping.")
+    print("\nAgent reached max iterations, stopping.")
     return None
 
 
